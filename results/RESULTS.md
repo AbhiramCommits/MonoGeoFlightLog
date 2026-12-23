@@ -16,8 +16,8 @@ All numbers in this report were produced on the **synthetic** renderer.
 |---|---|---|---|
 | k1 | -0.12000 | -0.12719 | 0.00719 |
 | k2 | 0.03000 | 0.08060 | 0.05060 |
-| p1 | 0.00120 | 9.97021e-04 | 2.02979e-04 |
-| p2 | -8.00000e-04 | -9.81472e-04 | 1.81472e-04 |
+| p1 | 0.00120 | 9.97018e-04 | 2.02982e-04 |
+| p2 | -8.00000e-04 | -9.81471e-04 | 1.81471e-04 |
 | k3 | 0 | -0.09873 | 0.09873 |
 
 - RMS reprojection error: **0.3498 px** over 16/20 detected views
@@ -40,7 +40,7 @@ Evaluated on 12/12 frame pairs of the `forward` sequence at [128, 416] (h,w), fr
 | translation angular error (deg) | 2.8133 |
 | recovered scale factor | 3.2611 |
 | true baseline (m) | 3.2833 |
-| runtime (ms/pair) | 9.69 |
+| runtime (ms/pair) | 9.46 |
 
 Same pipeline with a **one-frame** baseline (the gap the learned models are trained on), for comparison:
 
@@ -59,9 +59,9 @@ Held-out frames [85, 118] of `forward`, 34 frames at [128, 416] (h,w), depth ran
 
 | method | AbsRel (raw) | SqRel (scaled) | RMSE (scaled) | RMSE-log (scaled) | d<1.25 (scaled) | AbsRel (scaled) | d<1.25 (raw) |
 |---|---|---|---|---|---|---|---|
-| `classical_two_view` | 0.407 | 1.088 | 7.33 | 0.165 | 0.861 | 0.094 | 0 |
-| `self_supervised_monodepth` | 0.967 | 3.110 | 14.79 | 0.159 | 0.896 | 0.101 | 0 |
-| `pointmap` | 0.975 | 0.252 | 3.44 | 0.061 | 0.988 | 0.031 | 0 |
+| `classical_two_view` | 0.407 | 1.116 | 7.62 | 0.162 | 0.873 | 0.097 | 0 |
+| `self_supervised_monodepth` | 0.969 | 1.070 | 8.82 | 0.103 | 0.938 | 0.056 | 0 |
+| `pointmap` | 0.975 | 0.256 | 3.43 | 0.062 | 0.987 | 0.031 | 0 |
 
 *raw* = the network/triangulation output as-is (up to an unknown scale); *scaled* = after a single per-pair median scale factor. These are the standard Eigen et al. metrics.
 
@@ -70,9 +70,9 @@ Per-pair errors are rotation (deg) and translation *direction* (deg). ATE and RP
 
 | method | rotation (deg) | translation dir (deg) | ATE RMSE (m) | RPE trans (m/frame) | RPE rot (deg/frame) |
 |---|---|---|---|---|---|
-| `classical_two_view` | 0.276 | 4.901 | 2.084 | 1.7632 | 2.295 |
-| `self_supervised_monodepth` | 0.084 | 167.117 | 44.398 | 3.2125 | 0.082 |
-| `pointmap` | 0.589 | 23.316 | 4.875 | 0.8833 | 0.666 |
+| `classical_two_view` | 0.269 | 4.756 | 1.732 | 2.5010 | 2.624 |
+| `self_supervised_monodepth` | 0.127 | 10.173 | 7.163 | 0.3969 | 0.115 |
+| `pointmap` | 0.638 | 25.852 | 7.085 | 1.1435 | 0.671 |
 
 ### Scale analysis
 Monocular geometry is recovered only up to scale. `scale_factor` is the per-frame median ratio gt/pred; `drift` is the std/mean of that factor across frames. `with_umeyama` additionally allows a 7-DoF similarity, which a depth-only method cannot exploit but a pointmap method can.
@@ -80,8 +80,8 @@ Monocular geometry is recovered only up to scale. `scale_factor` is the per-fram
 | method | scale factor | drift (std/mean) | AbsRel (none) | AbsRel (median) | AbsRel (umeyama) | d<1.25 (none) | d<1.25 (median) |
 |---|---|---|---|---|---|---|---|
 | `classical_two_view` | 1.654 | 0.642 | 0.407 | 0.097 | 0.097 | 0 | 0.873 |
-| `self_supervised_monodepth` | 32.705 | 0.043 | 0.968 | 0.101 | 0.094 | 0 | 0.896 |
-| `pointmap` | 41.065 | 0.050 | 0.975 | 0.032 | 0.031 | 0 | 0.987 |
+| `self_supervised_monodepth` | 33.785 | 0.038 | 0.969 | 0.056 | 0.074 | 0 | 0.938 |
+| `pointmap` | 41.001 | 0.049 | 0.975 | 0.031 | 0.030 | 0 | 0.987 |
 | `classical_two_view_gap2` | 3.206 | 0.486 | 0.689 | 0.076 | 0.065 | 0 | 0.927 |
 
 ### Estimated vs calibrated focal length
@@ -90,7 +90,7 @@ Monocular geometry is recovered only up to scale. `scale_factor` is the per-fram
 |---|---|---|---|---|
 | `classical_two_view` | 346.17 | n/a | n/a | n/a |
 | `self_supervised_monodepth` | 346.17 | n/a | n/a | n/a |
-| `pointmap` | 346.17 | 343.05 | 3.12 | 0.90 |
+| `pointmap` | 346.17 | 342.13 | 4.04 | 1.17 |
 | `classical_two_view_gap2` | 346.17 | n/a | n/a | n/a |
 
 The classical and self-supervised methods *consume* the calibrated focal length; only the pointmap model estimates it, from the pointmap geometry alone.
@@ -100,79 +100,79 @@ Degradation of median-scaled AbsRel (%) relative to the clean held-out evaluatio
 
 | method | motion_blur_sev1 | motion_blur_sev2 | motion_blur_sev3 | low_texture_sev1 | low_texture_sev2 | low_texture_sev3 | low_light_sev1 | low_light_sev2 | low_light_sev3 | jpeg_artifacts_sev1 | jpeg_artifacts_sev2 | jpeg_artifacts_sev3 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `classical_two_view` | 55.2 | 14.4 | 69.1 | 12.0 | 83.4 | 163.2 | 241.5 | n/a | n/a | 89.7 | 181.0 | 167.7 |
-| `self_supervised_monodepth` | -7.7 | -21.1 | -33.8 | -28.6 | -64.5 | -60.8 | -33.2 | -46.3 | -36.6 | -6.5 | -5.6 | -14.9 |
-| `pointmap` | 4.8 | 28.2 | 51.9 | 25.0 | 70.0 | 100.7 | 233.0 | 877.7 | 1321.5 | 5.5 | 15.4 | 33.6 |
+| `classical_two_view` | 57.6 | 14.4 | 43.1 | 6.6 | 80.9 | 163.2 | 241.5 | n/a | n/a | 89.7 | 181.0 | 167.7 |
+| `self_supervised_monodepth` | 6.8 | -1.4 | -10.9 | -11.7 | 22.0 | 66.6 | 176.5 | 179.4 | 193.2 | 3.2 | 1.2 | -9.9 |
+| `pointmap` | 5.2 | 27.4 | 49.6 | 23.3 | 68.0 | 96.3 | 231.7 | 868.5 | 1313.8 | 5.9 | 15.6 | 33.5 |
 
 Domain shift (no image corruption, just a different flight regime):
 
 | method | altitude_descent | viewpoint_orbit |
 |---|---|---|
 | `classical_two_view` | 44.5 | 76.8 |
-| `self_supervised_monodepth` | -15.5 | 199.6 |
-| `pointmap` | 58.3 | 642.5 |
+| `self_supervised_monodepth` | -1.2 | 356.9 |
+| `pointmap` | 59.5 | 646.9 |
 
 
 Absolute values per corruption and severity:
 
 | variant | method | AbsRel (scaled) | d<1.25 (scaled) | rotation (deg) | AbsRel degradation (%) |
 |---|---|---|---|---|---|
-| motion_blur_sev1 | `classical_two_view` | 0.144 | 0.851 | 0.37 | 55.2 |
-| motion_blur_sev1 | `self_supervised_monodepth` | 0.094 | 0.902 | 0.09 | -7.7 |
-| motion_blur_sev1 | `pointmap` | 0.033 | 0.985 | 0.49 | 4.8 |
+| motion_blur_sev1 | `classical_two_view` | 0.146 | 0.848 | 0.37 | 57.6 |
+| motion_blur_sev1 | `self_supervised_monodepth` | 0.060 | 0.936 | 0.13 | 6.8 |
+| motion_blur_sev1 | `pointmap` | 0.033 | 0.985 | 0.57 | 5.2 |
 | motion_blur_sev2 | `classical_two_view` | 0.106 | 0.827 | 0.32 | 14.4 |
-| motion_blur_sev2 | `self_supervised_monodepth` | 0.081 | 0.926 | 0.09 | -21.1 |
-| motion_blur_sev2 | `pointmap` | 0.040 | 0.977 | 0.58 | 28.2 |
-| motion_blur_sev3 | `classical_two_view` | 0.157 | 0.728 | 0.48 | 69.1 |
-| motion_blur_sev3 | `self_supervised_monodepth` | 0.068 | 0.944 | 0.10 | -33.8 |
-| motion_blur_sev3 | `pointmap` | 0.047 | 0.962 | 0.86 | 51.9 |
-| low_texture_sev1 | `classical_two_view` | 0.104 | 0.844 | 0.25 | 12.0 |
-| low_texture_sev1 | `self_supervised_monodepth` | 0.073 | 0.930 | 0.10 | -28.6 |
-| low_texture_sev1 | `pointmap` | 0.039 | 0.985 | 0.62 | 25.0 |
-| low_texture_sev2 | `classical_two_view` | 0.170 | 0.667 | 0.58 | 83.4 |
-| low_texture_sev2 | `self_supervised_monodepth` | 0.036 | 0.984 | 0.10 | -64.5 |
-| low_texture_sev2 | `pointmap` | 0.053 | 0.974 | 0.81 | 70.0 |
+| motion_blur_sev2 | `self_supervised_monodepth` | 0.055 | 0.949 | 0.11 | -1.4 |
+| motion_blur_sev2 | `pointmap` | 0.039 | 0.977 | 0.60 | 27.4 |
+| motion_blur_sev3 | `classical_two_view` | 0.133 | 0.765 | 0.33 | 43.1 |
+| motion_blur_sev3 | `self_supervised_monodepth` | 0.050 | 0.963 | 0.12 | -10.9 |
+| motion_blur_sev3 | `pointmap` | 0.046 | 0.962 | 0.68 | 49.6 |
+| low_texture_sev1 | `classical_two_view` | 0.099 | 0.860 | 0.18 | 6.6 |
+| low_texture_sev1 | `self_supervised_monodepth` | 0.050 | 0.966 | 0.12 | -11.7 |
+| low_texture_sev1 | `pointmap` | 0.038 | 0.984 | 0.57 | 23.3 |
+| low_texture_sev2 | `classical_two_view` | 0.168 | 0.667 | 0.58 | 80.9 |
+| low_texture_sev2 | `self_supervised_monodepth` | 0.068 | 0.981 | 0.13 | 22.0 |
+| low_texture_sev2 | `pointmap` | 0.052 | 0.975 | 1.03 | 68.0 |
 | low_texture_sev3 | `classical_two_view` | 0.244 | 0.511 | 0.98 | 163.2 |
-| low_texture_sev3 | `self_supervised_monodepth` | 0.040 | 0.985 | 0.11 | -60.8 |
-| low_texture_sev3 | `pointmap` | 0.063 | 0.953 | 0.98 | 100.7 |
+| low_texture_sev3 | `self_supervised_monodepth` | 0.094 | 0.928 | 0.15 | 66.6 |
+| low_texture_sev3 | `pointmap` | 0.061 | 0.959 | 1.02 | 96.3 |
 | low_light_sev1 | `classical_two_view` | 0.316 | 0.470 | 0.94 | 241.5 |
-| low_light_sev1 | `self_supervised_monodepth` | 0.068 | 0.969 | 0.11 | -33.2 |
-| low_light_sev1 | `pointmap` | 0.104 | 0.925 | 3.53 | 233.0 |
+| low_light_sev1 | `self_supervised_monodepth` | 0.155 | 0.754 | 0.47 | 176.5 |
+| low_light_sev1 | `pointmap` | 0.103 | 0.927 | 3.64 | 231.7 |
 | low_light_sev2 | `classical_two_view` | n/a | n/a | n/a | n/a |
-| low_light_sev2 | `self_supervised_monodepth` | 0.055 | 0.945 | 0.13 | -46.3 |
-| low_light_sev2 | `pointmap` | 0.305 | 0.396 | 3.66 | 877.7 |
+| low_light_sev2 | `self_supervised_monodepth` | 0.157 | 0.746 | 1.01 | 179.4 |
+| low_light_sev2 | `pointmap` | 0.300 | 0.397 | 3.57 | 868.5 |
 | low_light_sev3 | `classical_two_view` | n/a | n/a | n/a | n/a |
-| low_light_sev3 | `self_supervised_monodepth` | 0.065 | 0.920 | 0.15 | -36.6 |
-| low_light_sev3 | `pointmap` | 0.443 | 0.267 | 5.96 | 1321.5 |
+| low_light_sev3 | `self_supervised_monodepth` | 0.165 | 0.725 | 1.13 | 193.2 |
+| low_light_sev3 | `pointmap` | 0.438 | 0.275 | 6.80 | 1313.8 |
 | jpeg_artifacts_sev1 | `classical_two_view` | 0.176 | 0.728 | 0.41 | 89.7 |
-| jpeg_artifacts_sev1 | `self_supervised_monodepth` | 0.096 | 0.899 | 0.08 | -6.5 |
-| jpeg_artifacts_sev1 | `pointmap` | 0.033 | 0.987 | 0.69 | 5.5 |
-| jpeg_artifacts_sev2 | `classical_two_view` | 0.260 | 0.582 | 1.14 | 181.0 |
-| jpeg_artifacts_sev2 | `self_supervised_monodepth` | 0.096 | 0.902 | 0.08 | -5.6 |
-| jpeg_artifacts_sev2 | `pointmap` | 0.036 | 0.987 | 0.94 | 15.4 |
+| jpeg_artifacts_sev1 | `self_supervised_monodepth` | 0.058 | 0.939 | 0.13 | 3.2 |
+| jpeg_artifacts_sev1 | `pointmap` | 0.033 | 0.987 | 0.69 | 5.9 |
+| jpeg_artifacts_sev2 | `classical_two_view` | 0.260 | 0.549 | 1.42 | 181.0 |
+| jpeg_artifacts_sev2 | `self_supervised_monodepth` | 0.057 | 0.942 | 0.12 | 1.2 |
+| jpeg_artifacts_sev2 | `pointmap` | 0.036 | 0.987 | 0.96 | 15.6 |
 | jpeg_artifacts_sev3 | `classical_two_view` | 0.248 | 0.604 | 0.65 | 167.7 |
-| jpeg_artifacts_sev3 | `self_supervised_monodepth` | 0.087 | 0.916 | 0.08 | -14.9 |
-| jpeg_artifacts_sev3 | `pointmap` | 0.042 | 0.987 | 1.08 | 33.6 |
+| jpeg_artifacts_sev3 | `self_supervised_monodepth` | 0.051 | 0.960 | 0.13 | -9.9 |
+| jpeg_artifacts_sev3 | `pointmap` | 0.041 | 0.987 | 1.23 | 33.5 |
 
 ### C++ vs Python inference
 
 | implementation | mean (ms) | p50 (ms) | p95 (ms) | notes |
 |---|---|---|---|---|
-| Python (PyTorch) | 28.701 | 28.645 | 29.207 | 50 runs, torch threads 4 |
-| C++ (backend below) | 18.330 | 18.246 | 19.163 | 50 runs, backend cv::dnn (OpenCV 4.10.0), threads 4 |
+| Python (PyTorch) | 29.916 | 29.763 | 31.622 | 50 runs, torch threads 4 |
+| C++ (backend below) | 22.696 | 22.074 | 27.195 | 50 runs, backend cv::dnn (OpenCV 4.10.0), threads 4 |
 
-- ONNX Runtime on the same graph: mean 34.399 ms, p50 34.067 ms, p95 35.023 ms
+- ONNX Runtime on the same graph: mean 41.678 ms, p50 40.468 ms, p95 46.958 ms
 
-- speedup (Python mean / C++ mean): **1.566x**
-- max abs output difference: **2.09808000e-05** (parity threshold 0.001000)
-- mean abs output difference: 3.50700000e-07
+- speedup (Python mean / C++ mean): **1.318x**
+- max abs output difference: **6.91410000e-06** (parity threshold 0.001000)
+- mean abs output difference: 2.15800000e-07
 
 ### Training convergence
 
 | model | schedule | loss (first epoch) | loss (last epoch) | reduction | wall time |
 |---|---|---|---|---|---|
-| self-supervised depth + pose | 12 epochs, batch 4, lr 3.000000e-04 | 0.2420 | 0.1137 | 53.0 % | 224 s |
-| two-view pointmap | 15 epochs, batch 2, lr 3.000000e-04 | 0.5497 | -0.1757 | 79.3 % | 31 s |
+| self-supervised depth + pose | 12 epochs, batch 4, lr 3.000000e-04 | 0.0930 | 0.0207 | 77.7 % | 244 s |
+| two-view pointmap | 15 epochs, batch 2, lr 3.000000e-04 | 0.5497 | -0.1814 | 78.1 % | 46 s |
 
 The pointmap number is its confidence-weighted L1 regression term; the full DUSt3R objective also contains a `-alpha*log(conf)` term which is unbounded below and can go negative once the fit is good.
 

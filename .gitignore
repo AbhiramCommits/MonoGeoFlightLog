@@ -35,3 +35,4 @@ env/
 
 # C++ build tree (already covered by build/, kept explicit)
 cpp/build/
+artifacts/real/

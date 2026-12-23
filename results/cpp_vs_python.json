@@ -1,28 +1,28 @@
 {
   "step": "bench-cpp-vs-python",
   "python": {
-    "mean_ms": 28.70142746003694,
-    "p50_ms": 28.64512499945704,
-    "p95_ms": 29.20730594851193,
+    "mean_ms": 29.91561498492956,
+    "p50_ms": 29.762916266918182,
+    "p95_ms": 31.622431194409728,
     "runs": 50,
     "threads": 4,
     "implementation": "python-pytorch"
   },
   "cpp": {
-    "mean_ms": 18.329671,
-    "p50_ms": 18.245834,
-    "p95_ms": 19.163352,
+    "mean_ms": 22.696133,
+    "p50_ms": 22.073937,
+    "p95_ms": 27.194979,
     "runs": 50,
     "threads": 4,
     "backend": "cv::dnn (OpenCV 4.10.0)",
-    "model_load_ms": 27.602084
+    "model_load_ms": 24.86525
   },
-  "speedup_mean": 1.5658452058434076,
-  "speedup_p50": 1.5699542700792433,
-  "speedup_p95": 1.5241230213019064,
-  "max_abs_diff": 2.09808e-05,
-  "mean_abs_diff": 3.507e-07,
+  "speedup_mean": 1.3180930418820493,
+  "speedup_p50": 1.3483284049835869,
+  "speedup_p95": 1.162804030641455,
+  "max_abs_diff": 6.9141e-06,
+  "mean_abs_diff": 2.158e-07,
   "parity_threshold": 0.001,
   "input_shape": "1x3x128x416",
-  "note": "Both timings measure one forward pass on the same fixed 1x3xHxW frame on CPU. The C++ side additionally verifies bit-level parity against the PyTorch output, so the speedup is a genuine replacement, not a different computation."
+  "note": "Both timings measure one forward pass on the same fixed 1x3xHxW frame on CPU. The C++ output is compared with the PyTorch output element by element."
 }
