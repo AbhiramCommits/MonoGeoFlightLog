@@ -204,9 +204,11 @@ def run_cpp(binary: str, frames_per_drive: int, runs: int) -> None:
                 {
                     "sequence": name,
                     "frame": int(i),
-                    "max_abs_diff_m": t["parity_max_abs_diff"],
-                    "mean_abs_diff_m": t["parity_mean_abs_diff"],
-                    "max_depth_m": float(y.max()),
+                    # Self-supervised depth has no unit, so also compare with its own size.
+                    "max_abs_diff": t["parity_max_abs_diff"],
+                    "mean_abs_diff": t["parity_mean_abs_diff"],
+                    "max_depth": float(y.max()),
+                    "max_diff_over_max_depth": t["parity_max_abs_diff"] / float(y.max()),
                     "cpp_mean_ms": t["mean_ms"],
                     "python_mean_ms": python_ms,
                 }
@@ -216,7 +218,8 @@ def run_cpp(binary: str, frames_per_drive: int, runs: int) -> None:
         "frames": len(rows),
         "threads": threads,
         "runs_per_frame": runs,
-        "max_abs_diff_m": max(r["max_abs_diff_m"] for r in rows),
+        "max_abs_diff": max(r["max_abs_diff"] for r in rows),
+        "max_diff_over_max_depth": max(r["max_diff_over_max_depth"] for r in rows),
         "cpp_mean_ms": float(cpp),
         "python_mean_ms": float(py),
         "speedup": float(py / cpp),
