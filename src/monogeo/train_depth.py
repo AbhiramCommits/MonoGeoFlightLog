@@ -131,7 +131,7 @@ class DepthTrainer:
         # inverse. Fed as (target, source), the network can predict one motion for both
         # neighbours: the minimum over sources only needs one of them to be right.
         poses = []
-        for i, offset in enumerate(batch["offsets"][0].tolist()):
+        for i, offset in enumerate(batch["offsets"].reshape(-1, n_src)[0].tolist()):
             if offset < 0:
                 poses.append(torch.linalg.inv(self.pose_net(sources[:, i], target)))
             else:
