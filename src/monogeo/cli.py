@@ -54,6 +54,16 @@ def set_threads(num_threads: int | None) -> None:
         pass
 
 
+def pick_device(cfg: dict[str, Any]) -> Any:
+    """Training device from ``device: auto | cpu | cuda``."""
+    import torch
+
+    name = cfg_get(cfg, "device", "cpu")
+    if name == "auto":
+        name = "cuda" if torch.cuda.is_available() else "cpu"
+    return torch.device(name)
+
+
 def load_config(path: str | Path | None) -> dict[str, Any]:
     """Read a YAML config, returning an empty dict when ``path`` is ``None``.
 

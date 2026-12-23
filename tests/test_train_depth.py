@@ -385,3 +385,22 @@ def test_dataset_rel_poses_match_the_geometry_convention(tmp_path) -> None:
             (sp @ np.linalg.inv(pose))[:3, :3] @ X + (sp @ np.linalg.inv(pose))[:3, 3],
             atol=1e-5,
         )
+
+
+def test_automask_keeps_each_image_to_itself() -> None:
+    """A batch must score exactly like its images one by one, each with its own mask."""
+    g = torch.Generator().manual_seed(0)
+    target = torch.rand(3, 3, 16, 24, generator=g)
+    sources = torch.rand(3, 2, 3, 16, 24, generator=g)
+    warped = [torch.rand(3, 3, 16, 24, generator=g) for _ in range(2)]
+    loss, mask = automask_min_reprojection(target, warped, sources, tie_break_noise=0.0)
+    assert loss.shape == mask.shape == (3, 1, 16, 24)
+    for i in range(3):
+        one, one_mask = automask_min_reprojection(
+            target[i : i + 1],
+            [w[i : i + 1] for w in warped],
+            sources[i : i + 1],
+            tie_break_noise=0.0,
+        )
+        assert torch.allclose(loss[i], one[0]) and torch.equal(mask[i], one_mask[0])
+    assert float(photometric_loss(target, warped, sources)["loss"]) <= 1.0

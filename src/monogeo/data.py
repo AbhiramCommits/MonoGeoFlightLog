@@ -1,10 +1,10 @@
-"""Data layer: sequences, synthetic fallback, and real-dataset loaders.
+"""Data layer: synthetic and real sequences behind one interface.
 
 The pipeline only ever consumes :class:`Sequence` objects. A sequence carries
 frames, ground-truth depth, ground-truth poses, intrinsics and distortion, so
 downstream code neither knows nor cares whether the numbers came from the
-deterministic synthetic renderer in :mod:`monogeo.synth` or from a real
-KITTI odometry / EuRoC recording dropped into ``data/``.
+deterministic synthetic renderer in :mod:`monogeo.synth` or from a KITTI or
+EuRoC recording (:mod:`monogeo.realdata`).
 
 Synthetic sequences are cached to ``data/cache/`` as ``.npz`` files because
 rendering is the only slow part of dataset construction.
@@ -24,12 +24,14 @@ import torch
 from torch.utils.data import Dataset
 
 from . import synth
+from .realdata import LOADERS
 
 __all__ = [
     "SYNTHETIC_KINDS",
     "Sequence",
     "SequenceDataset",
     "load_sequence",
+    "load_training_sequences",
     "slice_sequence",
     "splits",
     "to_tensor",
@@ -52,8 +54,8 @@ class Sequence:
 
     Attributes:
         name: Identifier, e.g. ``"forward"`` or ``"kitti:00"``.
-        source: Where the data came from: ``"synthetic"``, ``"kitti"`` or
-            ``"euroc"``.
+        source: Where the data came from: ``"synthetic"``, ``"kitti"``,
+            ``"kitti_raw"`` or ``"euroc"``.
         frames: ``(T, H, W, 3)`` uint8 RGB frames.
         depths: ``(T, H, W)`` float32 ground-truth camera-frame depth in metres
             (``0`` where unknown).
@@ -174,273 +176,6 @@ def _render_synthetic(
     )
 
 
-# --------------------------------------------------------------------------- #
-# real dataset loaders
-# --------------------------------------------------------------------------- #
-def _kitti_depth_from_velodyne(
-    velo_path: Path, K: np.ndarray, height: int, width: int
-) -> np.ndarray:
-    """Project a KITTI Velodyne scan into a sparse camera-frame depth map.
-
-    Args:
-        velo_path: Path to a ``.bin`` Velodyne scan (float32 x,y,z,i records).
-        K: ``(3, 3)`` rectified-camera intrinsics.
-        height: Output height in pixels.
-        width: Output width in pixels.
-
-    Returns:
-        ``(height, width)`` float32 depth in metres, zero where no return landed.
-    """
-    scan = np.fromfile(str(velo_path), dtype=np.float32).reshape(-1, 4)[:, :3]
-    # KITTI velodyne -> camera (rectified) extrinsic.
-    T = np.array(
-        [
-            [0.0, -1.0, 0.0, 0.0],
-            [0.0, 0.0, -1.0, 0.0],
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ]
-    )
-    cam = scan @ T[:3, :3].T + T[:3, 3]
-    z = cam[:, 2]
-    ok = z > 0.5
-    cam = cam[ok]
-    z = z[ok]
-    uv = (K[:3, :3] @ cam.T).T
-    uv = uv[:, :2] / uv[:, 2:3]
-    depth = np.zeros((height, width), np.float32)
-    px = np.rint(uv[:, 0]).astype(int)
-    py = np.rint(uv[:, 1]).astype(int)
-    keep = (px >= 0) & (px < width) & (py >= 0) & (py < height)
-    # painter's algorithm: write points far -> near so the nearest survives
-    idx = np.argsort(-z[keep])
-    depth[py[keep][idx], px[keep][idx]] = z[keep][idx]
-    return depth
-
-
-def load_kitti_odometry(
-    root: str | os.PathLike[str],
-    sequence: str = "00",
-    size: tuple[int, int] = DEFAULT_SIZE,
-    num_frames: int = 48,
-    start: int = 0,
-) -> Sequence:
-    """Load a KITTI odometry sequence from the standard on-disk layout.
-
-    Expects ``<root>/sequences/<seq>/image_0/*.png``, ``calib.txt`` and either
-    ``poses.txt`` or a KITTI ground-truth pose file. Ground-truth depth is taken
-    from ``velodyne_points/data/*.bin`` when present and left at zero otherwise
-    (KITTI odometry does not ship dense depth).
-
-    Args:
-        root: Dataset root, e.g. ``data/kitti_odom``.
-        sequence: Two-digit sequence id, e.g. ``"00"``.
-        size: ``(height, width)`` to resize frames to.
-        num_frames: Number of frames to return.
-        start: First frame index to return.
-
-    Returns:
-        A :class:`Sequence`.
-
-    Raises:
-        FileNotFoundError: If the expected KITTI files are missing.
-    """
-    import cv2
-
-    root = Path(root)
-    seq_dir = root / "sequences" / str(sequence)
-    img_dir = seq_dir / "image_0"
-    if not img_dir.is_dir():
-        raise FileNotFoundError(
-            f"KITTI odometry image_0 directory not found at {img_dir}. "
-            "Run `python scripts/fetch_data.py --dataset kitti_odom` for instructions."
-        )
-
-    calib_file = seq_dir / "calib.txt"
-    if not calib_file.exists():
-        raise FileNotFoundError(f"missing KITTI calibration file {calib_file}")
-    K = None
-    for line in calib_file.read_text().splitlines():
-        if line.startswith("P0:"):
-            P = np.array([float(v) for v in line.split()[1:]]).reshape(3, 4)
-            K = P[:3, :3].copy()
-            break
-    if K is None:
-        raise ValueError(f"no P0: entry in {calib_file}")
-
-    images = sorted(img_dir.glob("*.png")) + sorted(img_dir.glob("*.jpg"))
-    if not images:
-        raise FileNotFoundError(f"no images in {img_dir}")
-    images = images[start : start + num_frames]
-
-    height, width = int(size[0]), int(size[1])
-    frames = []
-    for p in images:
-        img = cv2.imread(str(p), cv2.IMREAD_COLOR)
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        frames.append(cv2.resize(img, (width, height), interpolation=cv2.INTER_AREA))
-    frames = np.stack(frames, 0)
-    sx = width / 1242.0  # KITTI image_0 is 1242x375
-    sy = height / 375.0
-    Ks = K.copy()
-    Ks[0, :] *= sx
-    Ks[1, :] *= sy
-
-    poses_file = seq_dir / "poses.txt"
-    poses = np.tile(np.eye(4), (len(images), 1, 1))
-    if poses_file.exists():
-        lines = [ln for ln in poses_file.read_text().splitlines() if ln.strip()]
-        for i in range(min(len(lines), len(images))):
-            T = np.array([float(v) for v in lines[i].split()]).reshape(3, 4)
-            poses[i, :3, :] = T  # world->cam already, KITTI convention
-
-    depths = np.zeros((len(images), height, width), np.float32)
-    velo_dir = seq_dir / "velodyne_points" / "data"
-    if velo_dir.is_dir():
-        bins = sorted(velo_dir.glob("*.bin"))[start : start + num_frames]
-        for i, b in enumerate(bins[: len(images)]):
-            depths[i] = _kitti_depth_from_velodyne(b, Ks, height, width)
-
-    return Sequence(
-        name=f"kitti:{sequence}",
-        source="kitti",
-        frames=frames,
-        depths=depths,
-        poses=poses.astype(np.float32),
-        K=Ks,
-        dist=np.zeros(5, np.float64),
-        meta={
-            "root": str(root),
-            "sequence": str(sequence),
-            "image_size_native": [375, 1242],
-            "has_lidar_depth": bool(velo_dir.is_dir()),
-            "resize_scale": [sx, sy],
-        },
-    )
-
-
-def load_euroc(
-    root: str | os.PathLike[str],
-    sequence: str = "MH_01_easy",
-    size: tuple[int, int] = DEFAULT_SIZE,
-    num_frames: int = 48,
-    start: int = 0,
-) -> Sequence:
-    """Load an EuRoC MAV sequence (cam0) from the standard on-disk layout.
-
-    Expects ``<root>/<sequence>/mav0/cam0/data/*.png``, ``cam0/sensor.yaml``
-    (intrinsics + distortion) and ``state_groundtruth_estimate0/data.csv`` for
-    poses. EuRoC ships stereo, not depth, so ground-truth depth is left at zero.
-
-    Args:
-        root: Dataset root, e.g. ``data/euroc``.
-        sequence: EuRoC sequence name, e.g. ``"MH_01_easy"``.
-        size: ``(height, width)`` to resize frames to.
-        num_frames: Number of frames to return.
-        start: First frame index to return.
-
-    Returns:
-        A :class:`Sequence`.
-
-    Raises:
-        FileNotFoundError: If the expected EuRoC files are missing.
-    """
-    import csv
-
-    import cv2
-
-    root = Path(root)
-    seq_dir = root / str(sequence) / "mav0"
-    cam_dir = seq_dir / "cam0"
-    img_dir = cam_dir / "data"
-    if not img_dir.is_dir():
-        raise FileNotFoundError(
-            f"EuRoC cam0 image directory not found at {img_dir}. "
-            "Run `python scripts/fetch_data.py --dataset euroc` for instructions."
-        )
-
-    images = sorted(img_dir.glob("*.png"))
-    if not images:
-        raise FileNotFoundError(f"no images in {img_dir}")
-    images = images[start : start + num_frames]
-
-    height, width = int(size[0]), int(size[1])
-    frames = []
-    native = None
-    for p in images:
-        img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
-        if native is None:
-            native = img.shape[:2]
-        frames.append(cv2.resize(img, (width, height), interpolation=cv2.INTER_AREA))
-    # EuRoC cam0 is greyscale; replicate to 3 channels so the whole pipeline
-    # (which assumes RGB) works unchanged.
-    frames = np.stack([np.stack([f] * 3, -1) for f in frames], 0)
-
-    # --- intrinsics + distortion from sensor.yaml -------------------------
-    K = np.array([[458.654, 0.0, 367.215], [0.0, 457.296, 248.375], [0.0, 0.0, 1.0]])
-    dist = np.array([-0.28340811, 0.07395907, 0.00019359, 1.76187114e-05, 0.0])
-    yaml_file = cam_dir / "sensor.yaml"
-    if yaml_file.exists():
-        try:
-            import yaml
-
-            cfg = yaml.safe_load(yaml_file.read_text())
-            intr = cfg.get("intrinsics", K.ravel().tolist())
-            K = np.array(intr, float).reshape(3, 3)
-            d = cfg.get("distortion_coefficients", dist.tolist())
-            dist = np.array(list(d)[:5] + [0.0] * max(0, 5 - len(d)), float)
-            dist = dist[:5]
-        except Exception as exc:  # pragma: no cover - defensive
-            print(f"[monogeo.data] could not parse {yaml_file}: {exc}; using defaults")
-
-    if native is not None:
-        sx = width / native[1]
-        sy = height / native[0]
-        Ks = K.copy()
-        Ks[0, :] *= sx
-        Ks[1, :] *= sy
-    else:
-        Ks = K.copy()
-
-    # --- ground-truth poses (TUM-style: t[ns], px,py,pz, qw,qx,qy,qz) -------
-    gt_file = seq_dir / "state_groundtruth_estimate0" / "data.csv"
-    poses = np.tile(np.eye(4), (len(images), 1, 1))
-    if gt_file.exists():
-        rows = []
-        with gt_file.open() as fh:
-            reader = csv.reader(fh)
-            next(reader, None)
-            for row in reader:
-                if len(row) >= 8:
-                    rows.append([float(v) for v in row[:8]])
-        rows = rows[start : start + num_frames]
-        for i, r in enumerate(rows[: len(images)]):
-            qw, qx, qy, qz = r[4], r[5], r[6], r[7]
-            R = _quat_to_matrix(qw, qx, qy, qz)
-            # TUM ground truth is body(world)->world; camera pose is the inverse
-            # of that, which is what the rest of the pipeline expects.
-            T_world_body = np.eye(4)
-            T_world_body[:3, :3] = R
-            T_world_body[:3, 3] = r[1:4]
-            poses[i] = np.linalg.inv(T_world_body)
-
-    return Sequence(
-        name=f"euroc:{sequence}",
-        source="euroc",
-        frames=frames,
-        depths=np.zeros((len(images), height, width), np.float32),
-        poses=poses.astype(np.float32),
-        K=Ks,
-        dist=dist.astype(np.float64),
-        meta={
-            "root": str(root),
-            "sequence": str(sequence),
-            "image_size_native": list(native) if native else None,
-            "has_depth_gt": False,
-        },
-    )
-
-
 def _quat_to_matrix(qw: float, qx: float, qy: float, qz: float) -> np.ndarray:
     """Convert a (w, x, y, z) quaternion to a 3x3 rotation matrix."""
     n = np.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
@@ -472,17 +207,17 @@ def load_sequence(
     altitude: float | None = None,
     verbose: bool = True,
 ) -> Sequence:
-    """Load a flight log, falling back to the synthetic renderer.
+    """Load a real sequence or render a synthetic one.
 
     ``name`` selects the source:
 
     * ``"forward"`` / ``"orbit"`` / ``"descent"`` -> synthetic renderer
       (deterministic in ``seed``).
+    * ``"kitti_raw:<drive>"`` -> KITTI raw under ``<root>/kitti_raw``.
     * ``"kitti:<seq>"`` -> KITTI odometry under ``<root>/kitti_odom``.
     * ``"euroc:<seq>"`` -> EuRoC MAV under ``<root>/euroc``.
 
-    If a real dataset is requested but its files are absent, the synthetic
-    renderer is used instead and the fallback is reported.
+    A real sequence that is missing raises ``FileNotFoundError``.
 
     Args:
         name: Sequence specifier (see above).
@@ -503,35 +238,27 @@ def load_sequence(
 
     Raises:
         ValueError: If ``name`` is an unknown synthetic kind and is not a valid
-            ``kitti:``/``euroc:`` specifier.
+            real-sequence specifier.
     """
-    if name.startswith("kitti"):
-        seq = name.split(":", 1)[1] if ":" in name else "00"
-        try:
-            loaded = load_kitti_odometry(root, seq, size=size, num_frames=num_frames)
-            if verbose:
-                print(f"[monogeo.data] loaded KITTI odometry sequence {seq} from {root}")
-            return loaded
-        except FileNotFoundError as exc:
-            if verbose:
-                print(f"[monogeo.data] KITTI unavailable ({exc}); falling back to synthetic")
-            name = "forward"
-
-    if name.startswith("euroc"):
-        seq = name.split(":", 1)[1] if ":" in name else "MH_01_easy"
-        try:
-            loaded = load_euroc(root, seq, size=size, num_frames=num_frames)
-            if verbose:
-                print(f"[monogeo.data] loaded EuRoC sequence {seq} from {root}")
-            return loaded
-        except FileNotFoundError as exc:
-            if verbose:
-                print(f"[monogeo.data] EuRoC unavailable ({exc}); falling back to synthetic")
-            name = "forward"
+    kind, _, sequence = name.partition(":")
+    if kind in LOADERS:
+        data = LOADERS[kind](Path(root), sequence, (int(size[0]), int(size[1])), int(num_frames))
+        if verbose:
+            print(f"[monogeo.data] loaded {name} from {root}")
+        return Sequence(
+            name=name,
+            source=kind,
+            frames=data["frames"],
+            depths=data["depths"],
+            poses=data["poses"].astype(np.float32),
+            K=data["K"],
+            dist=np.zeros(5, np.float64),
+            meta={"root": str(root), "has_depth_gt": bool(data["depths"].any())},
+        )
 
     if name not in SYNTHETIC_KINDS:
         raise ValueError(
-            f"unknown sequence {name!r}; expected one of {SYNTHETIC_KINDS} or 'kitti:<seq>' / 'euroc:<seq>'"
+            f"unknown sequence {name!r}; expected one of {SYNTHETIC_KINDS} or <{'|'.join(LOADERS)}>:<sequence>"
         )
 
     # Honour speed/altitude overrides by bypassing the cache when they are set.
@@ -623,6 +350,41 @@ def slice_sequence(seq: Sequence, start: int = 0, stop: int | None = None) -> Se
         dist=seq.dist,
         meta=meta,
     )
+
+
+def load_training_sequences(cfg: dict[str, Any], seed: int, verbose: bool = False) -> list[tuple]:
+    """``(sequence, target_indices)`` pairs to train on.
+
+    ``data.train_sequences`` lists whole sequences; every frame that moved is a
+    target, because a static camera gives self-supervision nothing to learn from.
+    Without it, the first 70% of ``data.sequence`` is used.
+    """
+    from .cli import cfg_get
+
+    size = (int(cfg_get(cfg, "data.height", 128)), int(cfg_get(cfg, "data.width", 416)))
+    names = cfg_get(cfg, "data.train_sequences", None)
+    out = []
+    for name in names or [cfg_get(cfg, "data.sequence", "forward")]:
+        seq = load_sequence(
+            name,
+            size=size,
+            num_frames=int(cfg_get(cfg, "data.num_frames", 48)),
+            seed=seed,
+            root=cfg_get(cfg, "data.data_root", "data"),
+            cache=bool(cfg_get(cfg, "data.cache", True)),
+            fov_deg=float(cfg_get(cfg, "synth.fov_deg", 62.0)),
+            distortion=cfg_get(cfg, "synth.distortion", None),
+            verbose=verbose,
+        )
+        if names:
+            centres = np.stack([np.linalg.inv(p)[:3, 3] for p in seq.poses.astype(np.float64)])
+            step = np.linalg.norm(np.diff(centres, axis=0), axis=1)
+            minimum = float(cfg_get(cfg, "data.min_baseline", 0.0))
+            idx = [i for i in range(1, len(seq) - 1) if min(step[i - 1], step[i]) > minimum]
+        else:
+            idx = list(range(1, min(max(4, int(0.7 * len(seq))), len(seq) - 1)))
+        out.append((seq, idx))
+    return out
 
 
 def splits(seq: Sequence, held_out_fraction: float = 0.7) -> tuple[list[int], list[int]]:
@@ -761,5 +523,6 @@ class SequenceDataset(Dataset):
             "pose": to_tensor(pose),
             "source_poses": to_tensor(source_poses),
             "rel_poses": to_tensor(rel),
+            "offsets": torch.tensor(self.sources_ids),
             "index": int(i),
         }

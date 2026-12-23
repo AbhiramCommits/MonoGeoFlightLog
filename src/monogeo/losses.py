@@ -191,7 +191,7 @@ def automask_min_reprojection(
 
     combined = torch.cat([identity, reproj], dim=1)
     best, idx = combined.min(dim=1)
-    mask = (idx >= s).to(best.dtype).unsqueeze(1)  # (B, 1, H, W)
+    mask = (idx >= s).to(best.dtype)  # (B, 1, H, W)
     return best * mask, mask
 
 

@@ -23,10 +23,10 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 
-from .cli import cfg_get, save_json
-from .data import SequenceDataset, load_sequence
+from .cli import cfg_get, pick_device, save_json
+from .data import SequenceDataset, load_sequence, load_training_sequences
 from .geometry import BackprojectDepth, Project3D, resize_like, scale_intrinsics, warp_image
 from .losses import disparity_smoothness, photometric_loss
 from .models import DepthNet, PoseNet
@@ -117,7 +117,6 @@ class DepthTrainer:
         target = batch["target"].to(self.device)
         sources = batch["sources"].to(self.device)  # (B, S, 3, H, W)
         K = batch["K"].to(self.device)
-        batch["inv_K"].to(self.device)
         n_src = sources.shape[1]
         b, _, h, w = target.shape
 
@@ -128,12 +127,18 @@ class DepthTrainer:
         total_smooth = target.new_zeros(())
         mask_frac = target.new_zeros(())
 
+        # The pair always goes in temporal order, and the motion to an earlier frame is the
+        # inverse. Fed as (target, source), the network can predict one motion for both
+        # neighbours: the minimum over sources only needs one of them to be right.
         poses = []
-        for i in range(n_src):
-            poses.append(self.pose_net(target, sources[:, i]))
+        for i, offset in enumerate(batch["offsets"][0].tolist()):
+            if offset < 0:
+                poses.append(torch.linalg.inv(self.pose_net(sources[:, i], target)))
+            else:
+                poses.append(self.pose_net(target, sources[:, i]))
 
         for factor, sh, sw in self._scale_factors(h, w):
-            idx = int(round(1.0 / factor)) - 1
+            idx = int(round(np.log2(1.0 / factor)))
             disp_s = disps[idx] if idx < len(disps) else disp0
             if disp_s.shape[-2:] != (sh, sw):
                 disp_s = F.interpolate(disp_s, size=(sh, sw), mode="bilinear", align_corners=False)
@@ -225,7 +230,6 @@ def run_train_depth(args: Any) -> int:
     size = (int(cfg_get(cfg, "data.height", 128)), int(cfg_get(cfg, "data.width", 416)))
     root = cfg_get(cfg, "data.data_root", "data")
     cache = bool(cfg_get(cfg, "data.cache", True))
-    train_name = cfg_get(cfg, "data.sequence", "forward")
     val_name = cfg_get(cfg, "data.eval_sequence", "orbit")
     num_frames = int(cfg_get(cfg, "data.num_frames", 48))
     max_samples = int(cfg_get(cfg, "train_depth.max_samples", 240))
@@ -242,17 +246,8 @@ def run_train_depth(args: Any) -> int:
         f"[train-depth] seed={seed} size={size[1]}x{size[0]} epochs={epochs} batch={batch_size} lr={lr}"
     )
     t_data = time.perf_counter()
-    train_seq = load_sequence(
-        train_name,
-        size=size,
-        num_frames=num_frames,
-        seed=seed,
-        root=root,
-        cache=cache,
-        fov_deg=float(cfg_get(cfg, "synth.fov_deg", 62.0)),
-        distortion=cfg_get(cfg, "synth.distortion", None),
-        verbose=bool(getattr(args, "verbose", False)),
-    )
+    train_seqs = load_training_sequences(cfg, seed, bool(getattr(args, "verbose", False)))
+    train_seq = train_seqs[0][0]
     val_seq = load_sequence(
         val_name,
         size=size,
@@ -264,15 +259,11 @@ def run_train_depth(args: Any) -> int:
         distortion=cfg_get(cfg, "synth.distortion", None),
         verbose=False,
     )
-    # Split the *training* sequence so the reported val curve is honest, and
-    # keep the separate eval sequence untouched for step 4/5.
-    n_train_seq = len(train_seq)
-    split = max(4, int(0.7 * n_train_seq))
-    train_idx = list(range(1, min(split, n_train_seq - 1)))
-    val_idx = list(range(max(1, split - 1), n_train_seq - 1))
-
-    train_ds = SequenceDataset(
-        train_seq, frame_ids=(0, -1, 1), max_samples=max_samples, indices=train_idx
+    n_val = len(val_seq)
+    val_idx = list(range(max(1, int(0.7 * n_val) - 1), n_val - 1))
+    train_ds = ConcatDataset(
+        SequenceDataset(seq, frame_ids=(0, -1, 1), max_samples=max_samples, indices=idx)
+        for seq, idx in train_seqs
     )
     val_ds = SequenceDataset(val_seq, frame_ids=(0, -1, 1), indices=val_idx[:12])
     data_secs = time.perf_counter() - t_data
@@ -286,13 +277,13 @@ def run_train_depth(args: Any) -> int:
     )
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
 
-    trainer = DepthTrainer(cfg, device="cpu", seed=seed)
+    trainer = DepthTrainer(cfg, device=pick_device(cfg), seed=seed)
     params = list(trainer.depth_net.parameters()) + list(trainer.pose_net.parameters())
     n_params = sum(p.numel() for p in params)
     opt = torch.optim.Adam(params, lr=lr)
     scheduler = torch.optim.lr_scheduler.StepLR(opt, step_size=max(1, epochs // 2), gamma=0.5)
     print(
-        f"[train-depth] parameters {n_params/1e6:.2f} M, supervised scales {trainer.supervised_scales}"
+        f"[train-depth] parameters {n_params / 1e6:.2f} M, supervised scales {trainer.supervised_scales}"
     )
 
     log_path = out_dir / "log.csv"
@@ -399,7 +390,7 @@ def run_train_depth(args: Any) -> int:
         f"[train-depth] photometric loss {first_loss:.5f} -> {last['train_photometric']:.5f} "
         f"({reduction:.1f}% reduction) in {summary['training_seconds']:.0f}s"
     )
-    print(f"[train-depth] saved {out_dir/'depth.pt'}, {out_dir/'pose.pt'}, {log_path}")
+    print(f"[train-depth] saved {out_dir / 'depth.pt'}, {out_dir / 'pose.pt'}, {log_path}")
     return 0
 
 

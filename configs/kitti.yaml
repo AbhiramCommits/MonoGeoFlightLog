@@ -1,0 +1,79 @@
+# Self-supervised depth + ego-motion and the pointmap model on KITTI raw.
+# Train, validation and test use different drives; all test drives belong to the
+# Eigen test split.
+
+seed: 0
+device: auto
+num_threads: 8
+
+data:
+  height: 128
+  width: 416
+  num_frames: 5000          # whole drives
+  data_root: data
+  min_baseline: 0.2         # metres between frames; skips a parked car
+  train_sequences:
+    - kitti_raw:2011_09_26_drive_0001
+    - kitti_raw:2011_09_26_drive_0005
+    - kitti_raw:2011_09_26_drive_0014
+    - kitti_raw:2011_09_26_drive_0015
+    - kitti_raw:2011_09_26_drive_0019
+    - kitti_raw:2011_09_26_drive_0022
+    - kitti_raw:2011_09_26_drive_0035
+    - kitti_raw:2011_09_26_drive_0039
+    - kitti_raw:2011_09_26_drive_0051
+    - kitti_raw:2011_09_26_drive_0061
+    - kitti_raw:2011_09_26_drive_0087
+    - kitti_raw:2011_09_26_drive_0091
+    - kitti_raw:2011_09_30_drive_0020
+  eval_sequence: kitti_raw:2011_09_26_drive_0095   # validation during training
+  test_sequences:
+    - kitti_raw:2011_09_26_drive_0002
+    - kitti_raw:2011_09_26_drive_0009
+    - kitti_raw:2011_09_26_drive_0023
+    - kitti_raw:2011_09_26_drive_0056
+    - kitti_raw:2011_09_26_drive_0059
+    - kitti_raw:2011_09_26_drive_0084
+    - kitti_raw:2011_09_26_drive_0106
+    - kitti_raw:2011_09_30_drive_0016
+  euroc_sequences: [euroc:V1_01_easy, euroc:V1_02_medium]
+
+twoview:
+  ratio_thresh: 0.75
+  ransac_prob: 0.999
+  ransac_threshold_px: 1.0
+  max_features: 4000
+
+depth:
+  pretrained: true          # ImageNet encoder, as in Monodepth2
+  num_scales: 4
+  min_depth: 0.1
+  max_depth: 100.0
+
+train_depth:
+  epochs: 20
+  batch_size: 12
+  lr: 0.0001
+  max_samples: 100000
+  out_dir: runs/kitti_depth
+
+pointmap:
+  patch_size: 16
+  embed_dim: 128
+  encoder_depth: 4
+  decoder_depth: 2
+  num_heads: 4
+  head_hidden: 128
+
+train_pointmap:
+  epochs: 20
+  batch_size: 16
+  lr: 0.0003
+  conf_reg: 0.2
+  gap: 1
+  max_samples: 100000
+  out_dir: runs/kitti_pointmap
+
+eval:
+  min_depth: 1.0
+  max_depth: 80.0
