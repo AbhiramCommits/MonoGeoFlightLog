@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -46,7 +47,7 @@ def drop_hidden_points(depth: np.ndarray, radius: int = 4, tolerance: float = 0.
     """Remove points seen through gaps in a nearer surface of a sparse depth image."""
     far = np.where(depth > 0, depth, np.inf).astype(np.float32)
     nearest = cv2.erode(far, np.ones((2 * radius + 1, 2 * radius + 1), np.uint8))
-    return np.where(depth <= nearest * (1.0 + tolerance), depth, 0.0).astype(np.float32)
+    return np.where(depth / (1.0 + tolerance) <= nearest, depth, 0.0).astype(np.float32)
 
 
 def _read_calib(path: Path) -> dict[str, np.ndarray]:
@@ -252,9 +253,14 @@ def euroc(
         info = yaml.safe_load((cloud.parent / "sensor.yaml").read_text())
         T_world_cloud = np.array(info["T_WR"]["data"], np.float64).reshape(4, 4)
         points = _read_ply(cloud)
-        for i, pose in enumerate(poses):
-            depth = project_depth(points, pose @ T_world_cloud, K, size)
-            depths[i] = drop_hidden_points(depth)
+
+        def depth_at(pose: np.ndarray) -> np.ndarray:
+            return drop_hidden_points(project_depth(points, pose @ T_world_cloud, K, size))
+
+        # Millions of points per frame, and NumPy releases the interpreter lock on them.
+        with ThreadPoolExecutor(8) as pool:
+            for i, depth in enumerate(pool.map(depth_at, poses)):
+                depths[i] = depth
     return {"frames": np.stack(frames), "K": K, "poses": np.stack(poses), "depths": depths}
 
 

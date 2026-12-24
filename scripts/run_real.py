@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
 
@@ -23,22 +25,58 @@ import torch
 
 from monogeo.cli import cfg_get, load_config, save_json, set_threads
 from monogeo.compare import _aggregate, load_depth_model, load_pointmap_model, load_pose_model
-from monogeo.data import load_sequence, slice_sequence, splits
+from monogeo.data import Sequence, load_sequence, slice_sequence, splits
 from monogeo.evaluate import _headline, _trajectory_metrics, evaluate_methods
 from monogeo.metrics import depth_metrics
 from monogeo.pointmap_ops import depth_from_pointmap
 
 OUT = Path("results/real")
+CACHE = Path("artifacts/real/sequences")
 WEIGHTS = {"synthetic": "configs/default.yaml", "kitti": "configs/kitti.yaml"}
 LEARNED = ("self_supervised_monodepth", "pointmap")
 
 
-def load_models(cfg: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "depth_net": load_depth_model(cfg),
-        "pose_net": load_pose_model(cfg),
-        "pointmap_net": load_pointmap_model(cfg)[0],
+def to_device(value: Any, device: str) -> Any:
+    if isinstance(value, dict):
+        return {k: to_device(v, device) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return type(value)(to_device(v, device) for v in value)
+    return value.to(device) if isinstance(value, torch.Tensor) else value
+
+
+class OnDevice(torch.nn.Module):
+    """Run a network on ``device`` for callers that keep their tensors on the CPU."""
+
+    def __init__(self, net: torch.nn.Module, device: str) -> None:
+        super().__init__()
+        self.net, self.device = net, device
+
+    def forward(self, *inputs: torch.Tensor) -> Any:
+        return to_device(self.net(*to_device(inputs, self.device)), "cpu")
+
+
+def load_models(cfg: dict[str, Any], device: str) -> dict[str, Any]:
+    nets = {
+        "depth_net": load_depth_model(cfg, device),
+        "pose_net": load_pose_model(cfg, device),
+        "pointmap_net": load_pointmap_model(cfg, device)[0],
     }
+    return {name: OnDevice(net, device) for name, net in nets.items()}
+
+
+def load_cached(name: str, size: tuple[int, int], num_frames: int) -> Sequence:
+    """A real sequence, prepared once and shared by the methods scored on it."""
+    path = CACHE / f"{name.replace(':', '_')}_{size[0]}x{size[1]}_{num_frames}.npz"
+    if not path.exists():
+        seq = load_sequence(name, size=size, num_frames=num_frames, verbose=False)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_suffix(".part.npz")
+        arrays = {k: getattr(seq, k) for k in ("frames", "depths", "poses", "K", "dist")}
+        np.savez(part, source=seq.source, **arrays)
+        part.replace(path)
+    data = np.load(path)
+    arrays = {k: data[k] for k in ("frames", "depths", "poses", "K", "dist")}
+    return Sequence(name=name, source=str(data["source"]), **arrays)
 
 
 @torch.no_grad()
@@ -95,52 +133,76 @@ def mean_metrics(records: list[dict[str, Any]]) -> dict[str, float]:
     )
 
 
-def run_eval(max_frames: int) -> None:
+def evaluate_task(
+    task: tuple[str, str, str, int, str],
+) -> tuple[dict[str, Any], dict[str, Any], list]:
+    """One method on one sequence, in a worker process of its own."""
+    group, name, key, max_frames, device = task
+    set_threads(1)
     real = load_config("configs/kitti.yaml")
-    set_threads(cfg_get(real, "num_threads"))
     size = (cfg_get(real, "data.height"), cfg_get(real, "data.width"))
     lo, hi = cfg_get(real, "eval.min_depth"), cfg_get(real, "eval.max_depth")
-    models = {k: load_models(load_config(v)) for k, v in WEIGHTS.items()}
+    if group == "synthetic":
+        full = load_sequence(name, size=size, num_frames=120, verbose=False)
+        held = splits(full)[1]
+        seq = slice_sequence(full, held[0], held[-1] + 1)
+    else:
+        seq = load_cached(name, size, max_frames)
+    method, _, weights = key.removesuffix("]").partition("[")
+    nets = load_models(load_config(WEIGHTS[weights]), device) if weights else {}
+    res = evaluate_methods(real, seq, nets, lo, hi, (method,))[method]
+    row = _headline(res["aggregate"])
+    row["mean_over_frames"] = mean_metrics(res["per_pair"])
+    row["pairs_ok"], row["pairs"] = res["num_ok"], len(res["per_pair"])
+    row.update(_trajectory_metrics(res["trajectory"], seq.poses))
+    if weights:
+        pred = predict_depths(nets, method, seq)
+        row["scale_analysis"] = scale_analysis(pred, seq.depths, lo, hi)
+    centres = np.linalg.inv(seq.poses.astype(np.float64))[:, :3, 3]
+    about = {
+        "frames": len(seq),
+        "path_length_m": float(np.linalg.norm(np.diff(centres, axis=0), axis=1).sum()),
+    }
+    return about, row, res["per_pair"]
+
+
+def run_eval(max_frames: int, workers: int, device: str) -> None:
+    real = load_config("configs/kitti.yaml")
     groups = {
         "synthetic": [cfg_get(load_config(WEIGHTS["synthetic"]), "data.sequence")],
         "kitti_raw": cfg_get(real, "data.test_sequences"),
         "euroc": cfg_get(real, "data.euroc_sequences"),
     }
+    keys = ["classical_two_view", *(f"{m}[{w}]" for w in WEIGHTS for m in LEARNED)]
+    # The flights are by far the longest, so they start first.
+    tasks = [
+        (group, name, key, max_frames, device)
+        for group in ("euroc", "kitti_raw", "synthetic")
+        for name in groups[group]
+        for key in keys
+    ]
     report: dict[str, Any] = {
-        "resolution_hw": size,
-        "depth_range_m": [lo, hi],
+        "resolution_hw": (cfg_get(real, "data.height"), cfg_get(real, "data.width")),
+        "depth_range_m": [cfg_get(real, "eval.min_depth"), cfg_get(real, "eval.max_depth")],
         "alignment": "one median scale per frame unless stated",
         "weights": WEIGHTS,
         "groups": {},
     }
+    size = tuple(report["resolution_hw"])
+    for name in (*groups["euroc"], *groups["kitti_raw"]):
+        print(f"[real] {name}: {len(load_cached(name, size, max_frames))} frames", flush=True)
+    results = {}
+    with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
+        futures = {pool.submit(evaluate_task, task): task[:3] for task in tasks}
+        for future in as_completed(futures):
+            results[futures[future]] = future.result()
+            print(f"[real] {len(results)}/{len(tasks)} {futures[future][1:]}", flush=True)
     for group, names in groups.items():
-        per_seq: dict[str, Any] = {}
-        pooled: dict[str, list] = {}
+        per_seq = {}
         for name in names:
-            if group == "synthetic":
-                full = load_sequence(name, size=size, num_frames=120, verbose=False)
-                held = splits(full)[1]
-                seq = slice_sequence(full, held[0], held[-1] + 1)
-            else:
-                seq = load_sequence(name, size=size, num_frames=max_frames)
-            entry: dict[str, Any] = {"frames": len(seq), "methods": {}}
-            for weights, nets in models.items():
-                methods = LEARNED if weights == "synthetic" else ("classical_two_view", *LEARNED)
-                for method, res in evaluate_methods(real, seq, nets, lo, hi, methods).items():
-                    key = method if method == "classical_two_view" else f"{method}[{weights}]"
-                    row = _headline(res["aggregate"])
-                    row["mean_over_frames"] = mean_metrics(res["per_pair"])
-                    row["pairs_ok"], row["pairs"] = res["num_ok"], len(res["per_pair"])
-                    row.update(_trajectory_metrics(res["trajectory"], seq.poses))
-                    if method in LEARNED:
-                        pred = predict_depths(nets, method, seq)
-                        row["scale_analysis"] = scale_analysis(pred, seq.depths, lo, hi)
-                    entry["methods"][key] = row
-                    pooled.setdefault(key, []).extend(res["per_pair"])
-            centres = np.linalg.inv(seq.poses.astype(np.float64))[:, :3, 3]
-            entry["path_length_m"] = float(np.linalg.norm(np.diff(centres, axis=0), axis=1).sum())
-            per_seq[name] = entry
-            print(f"[real] {name} done", flush=True)
+            about = results[group, name, keys[0]][0]
+            per_seq[name] = about | {"methods": {k: results[group, name, k][1] for k in keys}}
+        pooled = {k: [r for name in names for r in results[group, name, k][2]] for k in keys}
         report["groups"][group] = {
             "sequences": per_seq,
             "pooled": {
@@ -153,7 +215,7 @@ def run_eval(max_frames: int) -> None:
                 for k, v in pooled.items()
             },
         }
-        save_json(OUT / "metrics.json", report)
+    save_json(OUT / "metrics.json", report)
     for group, data in report["groups"].items():
         for key, row in data["pooled"].items():
             m = row["mean_over_frames"]
@@ -234,13 +296,15 @@ def main() -> None:
     sub = ap.add_subparsers(dest="command", required=True)
     ev = sub.add_parser("eval")
     ev.add_argument("--max-frames", type=int, default=5000)
+    ev.add_argument("--workers", type=int, default=4)
+    ev.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     cpp = sub.add_parser("cpp")
     cpp.add_argument("--binary", default="cpp/build/depth_infer")
     cpp.add_argument("--frames-per-drive", type=int, default=4)
     cpp.add_argument("--runs", type=int, default=30)
     args = ap.parse_args()
     if args.command == "eval":
-        run_eval(args.max_frames)
+        run_eval(args.max_frames, args.workers, args.device)
     else:
         run_cpp(args.binary, args.frames_per_drive, args.runs)
 

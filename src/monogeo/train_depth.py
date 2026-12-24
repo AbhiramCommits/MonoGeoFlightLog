@@ -93,7 +93,7 @@ class DepthTrainer:
         self.use_min_reproj = bool(cfg_get(cfg, "train_depth.use_min_reproj", True))
         # supervise the three finest decoder outputs
         self.supervised_scales = list(range(min(3, self.num_scales)))
-        self.generator = torch.Generator(device="cpu").manual_seed(self.seed)
+        self.generator = torch.Generator(device=self.device).manual_seed(self.seed)
 
     # ------------------------------------------------------------------ #
     def _scale_factors(self, height: int, width: int) -> list[tuple[float, int, int]]:
