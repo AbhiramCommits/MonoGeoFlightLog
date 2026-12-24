@@ -98,8 +98,9 @@ def evaluate_methods(
         out["pointmap"] = evaluate_pointmap(
             cfg, seq, pairs, models["pointmap_net"], min_depth, max_depth
         )
-    for _name, res in out.items():
-        res["trajectory"] = trajectory_from_records(res["per_pair"])
+    for res in out.values():
+        # Only consecutive pairs can be chained into a path.
+        res["trajectory"] = trajectory_from_records(res["per_pair"]) if pairs == all_pairs else {}
     return out
 
 
@@ -108,7 +109,8 @@ def trajectory_from_records(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     Pairs are assumed to be ``(i, i+gap)`` in increasing ``i``, so chaining the
     per-pair transforms yields the camera path up to an arbitrary global scale
-    and reference frame -- which is all a monocular method can observe.
+    and reference frame -- which is all a monocular method can observe. A pair
+    that failed counts as no motion, so later poses stay on their own frames.
 
     Args:
         records: Per-pair records containing a ``T_est`` entry.
@@ -118,12 +120,17 @@ def trajectory_from_records(records: list[dict[str, Any]]) -> dict[str, Any]:
         record carries a transform.
     """
     transforms = []
+    failed = 0
     for r in records:
         if r.get("ok") and isinstance(r.get("T_est"), list):
             transforms.append(np.asarray(r["T_est"], np.float64))
-    if len(transforms) < 2:
+        else:
+            transforms.append(np.eye(4))
+            failed += 1
+    if len(transforms) - failed < 2:
         return {}
-    return {"poses": compose_relative_poses(np.stack(transforms, 0)).tolist()}
+    poses = compose_relative_poses(np.stack(transforms, 0))
+    return {"poses": poses.tolist(), "failed_pairs": failed}
 
 
 def _trajectory_metrics(method_traj: dict[str, Any], gt_poses: np.ndarray) -> dict[str, Any]:
@@ -239,7 +246,6 @@ def run_evaluate(args: Any) -> int:
         models,
         min_depth,
         max_depth,
-        max_pairs=int(cfg_get(cfg, "eval.max_pairs", 24)),
     )
 
     gt_poses = np.asarray(seq.poses, np.float64)

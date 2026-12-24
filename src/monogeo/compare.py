@@ -464,6 +464,7 @@ def evaluate_pointmap(
         )
 
         R_gt, t_gt = relative_pose(seq.poses, i, j)
+        T_est = None
         try:
             pose = pose_from_pointmaps(pm1, pm2, conf=conf2, K=seq.K, gt_R=R_gt, gt_t=t_gt)
             pose_rec = {
@@ -473,6 +474,9 @@ def evaluate_pointmap(
                 "reprojection_median_px": pose.reprojection_median_px,
                 "inter_pointmap_scale": pose.scale,
             }
+            T_est = np.block(
+                [[pose.R, pose.t.reshape(3, 1)], [np.zeros((1, 3)), np.ones((1, 1))]]
+            ).tolist()
         except ValueError as exc:
             pose_rec = {
                 "error": str(exc),
@@ -494,9 +498,7 @@ def evaluate_pointmap(
                 "depth_umeyama": um,
                 "alignment": uinfo,
                 "pose": pose_rec,
-                "T_est": np.block(
-                    [[pose.R, pose.t.reshape(3, 1)], [np.zeros((1, 3)), np.ones((1, 1))]]
-                ).tolist(),
+                "T_est": T_est,
                 "runtime_ms": (time.perf_counter() - t0) * 1000.0,
             }
         )
@@ -567,7 +569,7 @@ def run_compare(args: Any) -> int:
         f"[compare] held-out frames {held[0]}..{held[-1]} of {full.name} ({seq.source}) "
         f"{seq.width}x{seq.height}, {len(pairs)} pairs, gap={gap}"
     )
-    print(f"[compare] evaluation slice {seq.name}, the training split is frames 1..{held[0]-1}")
+    print(f"[compare] evaluation slice {seq.name}, the training split is frames 1..{held[0] - 1}")
 
     depth_net = load_depth_model(cfg)
     pose_net = load_pose_model(cfg)

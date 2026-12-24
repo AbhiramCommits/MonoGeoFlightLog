@@ -1,148 +1,92 @@
 #!/usr/bin/env python
-"""Attempt to fetch a real dataset, or explain exactly how to place it locally.
+"""Download real sequences into ``data/`` in the layout ``monogeo.realdata`` reads.
 
-The repository is designed to run fully offline on the synthetic renderer, so
-this script never *requires* a download. It tries the network, and if that
-fails (or the dataset needs manual registration) it prints the directory layout
-:mod:`monogeo.data` expects and exits 0 with a clear message.
+    python scripts/fetch_data.py --dataset kitti_raw                 # every drive in the config
+    python scripts/fetch_data.py --dataset kitti_raw --drives 2011_09_26_drive_0002
+    python scripts/fetch_data.py --dataset euroc                     # Vicon Room 1, 6 GB
 
-Usage::
-
-    python scripts/fetch_data.py --dataset kitti_odom --out data/kitti_odom
-    python scripts/fetch_data.py --dataset euroc --out data/euroc
+KITTI (CC BY-NC-SA 3.0): https://www.cvlibs.net/datasets/kitti/raw_data.php
+EuRoC MAV: https://doi.org/10.3929/ethz-b-000690084
 """
 
 from __future__ import annotations
 
 import argparse
-import shutil
 import subprocess
-import sys
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-KITTI_NOTE = """\
-KITTI odometry ground truth + velodyne data needs a one-time browser download
-from https://www.cvlibs.net/datasets/kitti/eval_odometry.php (free, no login).
-Place the unzipped files so that `monogeo.data.load_kitti_odometry` finds:
+from monogeo.cli import cfg_get, load_config
 
-    {root}/sequences/<seq>/image_0/*.png
-    {root}/sequences/<seq>/calib.txt
-    {root}/sequences/<seq>/poses.txt          # optional GT poses
-    {root}/sequences/<seq>/velodyne_points/data/*.bin   # optional GT depth
-
-Then run:  monogeo evaluate --sequence kitti:00
-"""
-
-EUROC_NOTE = """\
-EuRoC MAV needs a one-time browser download from
-https://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets
-(e.g. MH_01_easy.zip, ASL format, CC BY 4.0). Place it so that
-`monogeo.data.load_euroc` finds:
-
-    {root}/<seq>/mav0/cam0/data/*.png
-    {root}/<seq>/mav0/cam0/sensor.yaml
-    {root}/<seq>/mav0/state_groundtruth_estimate0/data.csv
-
-Then run:  monogeo evaluate --sequence euroc:MH_01_easy
-"""
-
-URLS = {
-    # Small, scriptable subsets. Full KITTI/EuRoC need the browser flow above.
-    "kitti_odom": [
-        "https://s3.eu-central-1.amazonaws.com/avg-kitti/data_odometry_calib.zip",
-    ],
-    "euroc": [
-        "https://zenodo.org/record/3524720/files/MH_01_easy.zip",
-    ],
-}
+KITTI = "https://s3.eu-central-1.amazonaws.com/avg-kitti/raw_data"
+EUROC = (
+    "https://www.research-collection.ethz.ch/server/api/core/bitstreams/"
+    "02ecda9a-298f-498b-970c-b7c44334d880/content"
+)
 
 
-def try_download(url: str, dest: Path, timeout: int = 20) -> bool:
-    """Attempt a single download with curl or urllib.
-
-    Args:
-        url: Source URL.
-        dest: Destination file path.
-        timeout: Network timeout in seconds.
-
-    Returns:
-        ``True`` if the file was written, ``False`` otherwise.
-    """
+def download(url: str, dest: Path) -> Path:
+    """Fetch ``url`` with curl, resuming a partial file."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    curl = shutil.which("curl")
-    if curl:
-        res = subprocess.run(
-            [curl, "-fL", "--max-time", str(timeout), "-o", str(dest), url],
-            capture_output=True,
-            text=True,
-        )
-        return res.returncode == 0 and dest.exists() and dest.stat().st_size > 0
-
-    try:  # pragma: no cover - curl is present in CI and locally
-        import urllib.request
-
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            dest.write_bytes(resp.read())
-        return True
-    except Exception:
-        return False
+    cmd = ["curl", "-fsSL", "--retry", "5", "-C", "-", "-o", str(dest), url]
+    subprocess.run(cmd, check=True)
+    return dest
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point. Always exits 0: absence of network is not an error."""
+def extract(archive: Path, root: Path, wanted: tuple[str, ...]) -> None:
+    """Unpack only the members whose path contains one of ``wanted``."""
+    with zipfile.ZipFile(archive) as zf:
+        zf.extractall(root, [n for n in zf.namelist() if any(w in n for w in wanted)])
+
+
+def fetch_drive(drive: str, root: Path) -> None:
+    day = drive.split("_drive_")[0]
+    if (root / day / f"{drive}_sync").is_dir():
+        return
+    archive = download(f"{KITTI}/{drive}/{drive}_sync.zip", root / f"{drive}_sync.zip")
+    extract(archive, root, ("/image_02/", "/velodyne_points/", "/oxts/"))
+    archive.unlink()
+    print(f"[fetch_data] {drive}", flush=True)
+
+
+def fetch_euroc(root: Path) -> None:
+    archive = download(EUROC, root / "vicon_room1.zip")
+    with zipfile.ZipFile(archive) as outer:
+        for name in outer.namelist():
+            if name.endswith(".zip") and "/._" not in name:  # one ASL archive per sequence
+                inner = Path(outer.extract(name, root / "archives"))
+                extract(inner, root / inner.stem, ("mav0/cam0", "mav0/state", "mav0/pointcloud"))
+                inner.unlink()
+                print(f"[fetch_data] {inner.stem}", flush=True)
+    archive.unlink()
+
+
+def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dataset", choices=["kitti_odom", "euroc"], required=True)
-    ap.add_argument("--out", default=None, help="destination root (default: data/<dataset>)")
-    ap.add_argument("--timeout", type=int, default=20)
-    ap.add_argument("--force", action="store_true", help="re-download even if present")
-    args = ap.parse_args(argv)
+    ap.add_argument("--dataset", choices=["kitti_raw", "euroc"], required=True)
+    ap.add_argument("--drives", nargs="*", help="KITTI drives; default: all in --config")
+    ap.add_argument("--config", default="configs/kitti.yaml")
+    ap.add_argument("--root", default="data")
+    args = ap.parse_args()
+    root = Path(args.root) / args.dataset
 
-    root = Path(args.out) if args.out else Path("data") / args.dataset
-    marker = root / ".downloaded"
-
-    if marker.exists() and not args.force:
-        print(f"[fetch_data] {root} already marked as downloaded; nothing to do.")
-        return 0
-
-    print(f"[fetch_data] dataset={args.dataset} root={root}")
-    ok_any = False
-    for url in URLS.get(args.dataset, []):
-        name = url.rsplit("/", 1)[-1]
-        dest = root / name
-        if dest.exists() and not args.force:
-            print(f"[fetch_data]   already present: {dest}")
-            ok_any = True
-            continue
-        print(f"[fetch_data]   trying {url} ...")
-        if try_download(url, dest, timeout=args.timeout):
-            print(f"[fetch_data]   downloaded {dest} ({dest.stat().st_size} bytes)")
-            ok_any = True
-            print(
-                "[fetch_data]   NOTE: unzip it and check the layout below before running "
-                "the pipeline."
-            )
-        else:
-            print(f"[fetch_data]   could not download {url}")
-
-    note = (KITTI_NOTE if args.dataset == "kitti_odom" else EUROC_NOTE).format(root=root)
-    if ok_any:
-        print("\n[fetch_data] partial download succeeded. Remaining manual steps:\n")
-    else:
-        print(
-            "\n[fetch_data] no download succeeded (offline, or the host requires a browser).\n"
-            "              This is expected and fine: MonoGeoFlightLog runs on the deterministic\n"
-            "              synthetic renderer by default. To use real data:\n"
-        )
-    print(note)
-    print(
-        "\n[fetch_data] The synthetic fallback needs no data at all:\n"
-        "    python -c \"from monogeo.data import load_sequence; print(load_sequence('forward')[0].shape)\"\n"
-    )
-    root.mkdir(parents=True, exist_ok=True)
-    if ok_any:
-        marker.write_text("partial\n")
-    return 0
+    if args.dataset == "euroc":
+        fetch_euroc(root)
+        return
+    drives = args.drives
+    if not drives:
+        cfg = load_config(args.config)
+        names = cfg_get(cfg, "data.train_sequences") + cfg_get(cfg, "data.test_sequences")
+        names.append(cfg_get(cfg, "data.eval_sequence"))
+        drives = [n.partition(":")[2] for n in names]
+    for day in sorted({d.split("_drive_")[0] for d in drives}):
+        archive = download(f"{KITTI}/{day}_calib.zip", root / f"{day}_calib.zip")
+        extract(archive, root, ("calib",))
+        archive.unlink()
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda d: fetch_drive(d, root), drives))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

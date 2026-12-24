@@ -20,10 +20,10 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 
-from .cli import cfg_get, save_json
-from .data import load_sequence
+from .cli import cfg_get, pick_device, save_json
+from .data import load_sequence, load_training_sequences
 from .models.pointmap_net import PointmapNet, PointmapPairDataset
 
 __all__ = ["pointmap_loss", "run_train_pointmap"]
@@ -103,7 +103,6 @@ def run_train_pointmap(args: Any) -> int:
     size = (int(cfg_get(cfg, "data.height", 128)), int(cfg_get(cfg, "data.width", 416)))
     root = cfg_get(cfg, "data.data_root", "data")
     cache = bool(cfg_get(cfg, "data.cache", True))
-    train_name = cfg_get(cfg, "data.sequence", "forward")
     val_name = cfg_get(cfg, "data.eval_sequence", "orbit")
     num_frames = int(cfg_get(cfg, "data.num_frames", 120))
 
@@ -124,17 +123,9 @@ def run_train_pointmap(args: Any) -> int:
         f"[train-pointmap] seed={seed} size={size[1]}x{size[0]} epochs={epochs} batch={batch_size} lr={lr}"
     )
 
-    train_seq = load_sequence(
-        train_name,
-        size=size,
-        num_frames=num_frames,
-        seed=seed,
-        root=root,
-        cache=cache,
-        fov_deg=float(cfg_get(cfg, "synth.fov_deg", 62.0)),
-        distortion=cfg_get(cfg, "synth.distortion", None),
-        verbose=bool(getattr(args, "verbose", False)),
-    )
+    device = pick_device(cfg)
+    train_seqs = load_training_sequences(cfg, seed, bool(getattr(args, "verbose", False)))
+    train_seq = train_seqs[0][0]
     val_seq = load_sequence(
         val_name,
         size=size,
@@ -146,9 +137,9 @@ def run_train_pointmap(args: Any) -> int:
         distortion=cfg_get(cfg, "synth.distortion", None),
         verbose=False,
     )
-    split = max(4, int(0.7 * len(train_seq)))
-    train_ds = PointmapPairDataset(
-        train_seq, gap=gap, max_samples=max_samples, indices=list(range(1, split))
+    train_ds = ConcatDataset(
+        PointmapPairDataset(seq, gap=gap, max_samples=max_samples, indices=idx)
+        for seq, idx in train_seqs
     )
     val_ds = PointmapPairDataset(
         val_seq, gap=gap, indices=list(range(1, min(13, len(val_seq) - gap)))
@@ -170,8 +161,9 @@ def run_train_pointmap(args: Any) -> int:
         num_heads=int(cfg_get(cfg, "pointmap.num_heads", 4)),
         head_hidden=int(cfg_get(cfg, "pointmap.head_hidden", 128)),
     )
+    model.to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[train-pointmap] provenance: {provenance}; parameters {n_params/1e6:.2f} M")
+    print(f"[train-pointmap] provenance: {provenance}; parameters {n_params / 1e6:.2f} M")
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
@@ -186,6 +178,7 @@ def run_train_pointmap(args: Any) -> int:
         steps = 0
         for batch in train_loader:
             opt.zero_grad(set_to_none=True)
+            batch = {k: v.to(device) for k, v in batch.items()}
             out = model(batch["img1"], batch["img2"])
             losses = pointmap_loss(out, batch, alpha=alpha)
             losses["total"].backward()
@@ -202,6 +195,7 @@ def run_train_pointmap(args: Any) -> int:
         vsteps = 0
         with torch.no_grad():
             for batch in val_loader:
+                batch = {k: v.to(device) for k, v in batch.items()}
                 out = model(batch["img1"], batch["img2"])
                 losses = pointmap_loss(out, batch, alpha=alpha)
                 for k in vacc:
@@ -274,7 +268,7 @@ def run_train_pointmap(args: Any) -> int:
         f"(negative is expected: the -alpha*log(conf) term is unbounded below) "
         f"in {summary['training_seconds']:.0f}s"
     )
-    print(f"[train-pointmap] saved {out_dir/'pointmap.pt'} and {log_path}")
+    print(f"[train-pointmap] saved {out_dir / 'pointmap.pt'} and {log_path}")
     return 0
 
 

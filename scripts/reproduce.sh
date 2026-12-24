@@ -70,9 +70,12 @@ if [ "${SKIP_CPP:-0}" = "1" ]; then
   echo "SKIP_CPP=1 set: skipping ONNX export and C++ build"
 else
   $PY -m monogeo.cli export --config "$CONFIG" --out artifacts/depth_net.onnx
-  cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+  cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release ${OpenCV_DIR:+-DOpenCV_DIR="$OpenCV_DIR"}
   cmake --build cpp/build -j
   ctest --test-dir cpp/build --output-on-failure
+  cpp/build/depth_infer --onnx artifacts/depth_net.onnx --input artifacts/sample_input.bin \
+    --compare artifacts/python_output.bin --timing-json results/cpp_timing.json \
+    --runs 50 --warmup 10 --threads 4
   $PY scripts/bench_cpp_vs_python.py
 fi
 

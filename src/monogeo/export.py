@@ -153,6 +153,35 @@ def percentiles(values: list[float]) -> dict[str, float]:
     }
 
 
+def export_onnx(net: torch.nn.Module, x: torch.Tensor, onnx_path: Path, opset: int = 17) -> Any:
+    """Write ``net`` as a fixed-shape ONNX graph that cv::dnn can load, and return the graph."""
+    export_kwargs: dict[str, Any] = dict(
+        input_names=["input"],
+        output_names=["depth"],
+        opset_version=opset,
+        do_constant_folding=True,
+    )
+    # torch >= 2.6 defaults to the dynamo exporter, which needs the extra
+    # `onnxscript` package. This repository declares only `onnx`/`onnxruntime`,
+    # so ask for the TorchScript exporter explicitly and fall back if the
+    # installed torch predates the `dynamo` flag.
+    try:
+        torch.onnx.export(net, (x,), str(onnx_path), dynamo=False, **export_kwargs)
+    except TypeError:  # pragma: no cover - older torch
+        torch.onnx.export(net, (x,), str(onnx_path), **export_kwargs)
+    print(f"[export] wrote {onnx_path} ({onnx_path.stat().st_size / 1e6:.2f} MB, opset {opset})")
+
+    import onnx
+
+    model = onnx.load(str(onnx_path))
+    n_clip = lower_clip_to_relu(model)
+    if n_clip:
+        onnx.save(model, str(onnx_path))
+        print(f"[export] lowered {n_clip} Clip node(s) to Relu for OpenCV 4.6 cv::dnn")
+    onnx.checker.check_model(model)
+    return model
+
+
 def run_export(args: Any) -> int:
     """``monogeo export``: write the ONNX graph, reference tensors and Python timings.
 
@@ -218,32 +247,7 @@ def run_export(args: Any) -> int:
     ref_np.tofile(onnx_path.parent / "python_output.bin")
     print(f"[export] PyTorch depth range {float(ref.min()):.3f} .. {float(ref.max()):.3f} m")
 
-    dynamic_axes = None
-    export_kwargs: dict[str, Any] = dict(
-        input_names=["input"],
-        output_names=["depth"],
-        opset_version=opset,
-        dynamic_axes=dynamic_axes,
-        do_constant_folding=True,
-    )
-    # torch >= 2.6 defaults to the dynamo exporter, which needs the extra
-    # `onnxscript` package. This repository declares only `onnx`/`onnxruntime`,
-    # so ask for the TorchScript exporter explicitly and fall back if the
-    # installed torch predates the `dynamo` flag.
-    try:
-        torch.onnx.export(net, (x,), str(onnx_path), dynamo=False, **export_kwargs)
-    except TypeError:  # pragma: no cover - older torch
-        torch.onnx.export(net, (x,), str(onnx_path), **export_kwargs)
-    print(f"[export] wrote {onnx_path} ({onnx_path.stat().st_size / 1e6:.2f} MB, opset {opset})")
-
-    import onnx
-
-    model = onnx.load(str(onnx_path))
-    n_clip = lower_clip_to_relu(model)
-    if n_clip:
-        onnx.save(model, str(onnx_path))
-        print(f"[export] lowered {n_clip} Clip node(s) to Relu for OpenCV 4.6 cv::dnn")
-    onnx.checker.check_model(model)
+    model = export_onnx(net, x, onnx_path, opset)
     print(f"[export] onnx.checker OK, {len(model.graph.node)} nodes")
 
     import onnxruntime as ort

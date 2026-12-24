@@ -81,8 +81,7 @@ def main(argv: list[str] | None = None) -> int:
         "input_shape": cpp.get("input_shape_string"),
         "note": (
             "Both timings measure one forward pass on the same fixed 1x3xHxW frame on CPU. "
-            "The C++ side additionally verifies bit-level parity against the PyTorch output, so "
-            "the speedup is a genuine replacement, not a different computation."
+            "The C++ output is compared with the PyTorch output element by element."
         ),
     }
     out = results / "cpp_vs_python.json"
